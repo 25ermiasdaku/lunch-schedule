@@ -1,0 +1,312 @@
+// Prisma schema for Lunch Management System
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Admin {
+  id                    String   @id @default(cuid())
+  username              String   @unique
+  passwordHash          String
+  email                 String?  @unique
+  name                  String?
+  // Two-tier admin system:
+  //  - SUPER  = system/super admin (the seeded default admin). Can create/edit/delete other admins AND promote members to admin.
+  //  - ADMIN  = regular admin (created by a super admin). Has full system access EXCEPT cannot manage other admins or promote members.
+  adminRole             String   @default("ADMIN")  // SUPER | ADMIN
+  mustChangeCredentials Boolean  @default(false)
+  isDefaultAdmin        Boolean  @default(false)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  // Admin-to-admin chat (private between two admins — not visible to members or other regular admins)
+  chatSent     AdminChatMessage[] @relation("AdminChatFrom")
+  chatReceived AdminChatMessage[] @relation("AdminChatTo")
+  // Reports submitted by this admin (Regular Admins submit reports to Super Admins)
+  reports      AdminReport[]      @relation("AdminReports")
+  // Reports this admin has reviewed (Super Admins mark reports as reviewed)
+  reviewedReports AdminReport[]  @relation("AdminReportReviewer")
+}
+
+model Group {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  color     String   @default("amber")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  members   Member[]
+  invitations Invitation[]
+  schedules ScheduleConfig[]
+}
+
+model Member {
+  id           String   @id @default(cuid())
+  name         String
+  username     String   @unique
+  passwordHash String
+  email        String?  @unique
+  phone        String?
+  avatar       String?  // base64 data URL for profile picture
+  firebaseUid  String?  @unique  // Firebase Auth user ID (if using Firebase Auth)
+  status         String    @default("APPROVED")  // APPROVED (Active), PENDING (awaiting admin approval), SUSPENDED (temporarily blocked), REJECTED (Inactive)
+  // Self-registration goes through PENDING. Admin flips to APPROVED via /approve endpoint.
+  // Admin can also set to SUSPENDED (temporary) or REJECTED (Inactive) at any time.
+  approvedAt     DateTime?  // when admin approved (status set to APPROVED)
+  approvedById   String?    // soft ref to Admin.id (no FK to avoid cascade complexity)
+  rejectionReason String?   // optional reason when admin rejects
+  groupId      String?
+  group        Group?   @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  messages     Message[]
+  confirmations Confirmation[]
+  chatSent     ChatMessage[] @relation("ChatFrom")
+  chatReceived ChatMessage[] @relation("ChatTo")
+  passwordResets PasswordReset[]
+  emailLogs    EmailLog[]
+  payments     Payment[]
+}
+
+enum InvitationStatus {
+  PENDING
+  CONFIRMED
+  DECLINED
+  COMPLETED
+}
+
+enum DayOfWeek {
+  MONDAY
+  TUESDAY
+  WEDNESDAY
+  THURSDAY
+  FRIDAY
+}
+
+model Invitation {
+  id          String          @id @default(cuid())
+  groupId     String
+  group       Group           @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  dayOfWeek   DayOfWeek
+  date        DateTime
+  weekStart   DateTime
+  status      InvitationStatus @default(PENDING)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  confirmations Confirmation[]
+  messages    Message[]
+
+  @@unique([groupId, date])
+}
+
+enum ConfirmationStatus {
+  CONFIRMED
+  DECLINED
+}
+
+model Confirmation {
+  id           String            @id @default(cuid())
+  invitationId String
+  invitation   Invitation        @relation(fields: [invitationId], references: [id], onDelete: Cascade)
+  memberId     String
+  member       Member            @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  status       ConfirmationStatus
+  note         String?
+  createdAt    DateTime          @default(now())
+}
+
+enum MessageType {
+  INVITATION
+  REMINDER
+  THANK_YOU
+  ANNOUNCEMENT
+}
+
+model Message {
+  id           String     @id @default(cuid())
+  memberId     String
+  member       Member     @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  invitationId String?
+  invitation   Invitation? @relation(fields: [invitationId], references: [id], onDelete: SetNull)
+  type         MessageType
+  title        String
+  content      String
+  read         Boolean    @default(false)
+  createdAt    DateTime   @default(now())
+}
+
+model ScheduleConfig {
+  id        String     @id @default(cuid())
+  dayOfWeek DayOfWeek  @unique
+  groupId   String
+  group     Group      @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+}
+
+enum EmailType {
+  CREDENTIALS
+  PASSWORD_RESET
+  NOTIFICATION
+}
+
+model EmailLog {
+  id        String    @id @default(cuid())
+  toEmail   String
+  subject   String
+  body      String
+  type      EmailType
+  memberId  String?
+  member    Member?   @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  read      Boolean   @default(false)
+  createdAt DateTime  @default(now())
+}
+
+model ChatMessage {
+  id           String   @id @default(cuid())
+  fromMemberId String
+  fromMember   Member   @relation("ChatFrom", fields: [fromMemberId], references: [id], onDelete: Cascade)
+  toMemberId   String
+  toMember     Member   @relation("ChatTo", fields: [toMemberId], references: [id], onDelete: Cascade)
+  content      String
+  read         Boolean  @default(false)
+  createdAt    DateTime @default(now())
+}
+
+model PasswordReset {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  memberId  String
+  member    Member   @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  used      Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+// ===== Payment System (Ethiopian Standard) =====
+
+enum PaymentStatus {
+  PENDING       // Payment initiated, awaiting confirmation
+  COMPLETED     // Payment confirmed by provider
+  FAILED        // Payment failed or rejected
+  CANCELLED     // Member cancelled the payment
+  REFUNDED      // Admin issued a refund
+}
+
+enum PaymentMethod {
+  TELEBIRR          // Ethio Telecom Telebirr
+  CBE                // Commercial Bank of Ethiopia
+  DASHEN             // Dashen Bank
+  AWASH              // Awash Bank
+  HIBRET             // Hibret Bank
+  ABAY               // Bank of Abyssinia
+  WEGAGEN            // Wegagen Bank
+  COOP               // Cooperative Bank of Oromia
+  BERHAN             // Berhan Bank
+  OTHER              // Other Ethiopian bank
+}
+
+enum PaymentType {
+  LUNCH_FEE       // Weekly lunch participation fee
+  MEMBERSHIP      // Monthly/annual membership fee
+  DEPOSIT         // Security deposit
+  PENALTY         // Late/no-show penalty
+  CUSTOM          // Custom payment
+}
+
+model Payment {
+  id              String        @id @default(cuid())
+  memberId        String
+  member          Member        @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  // Payment details
+  amount          Float         // Amount in ETB (Ethiopian Birr)
+  type            PaymentType
+  method          PaymentMethod
+  status          PaymentStatus @default(PENDING)
+
+  // Provider transaction info
+  reference       String        @unique  // Internal reference (e.g. LS-2026-000001)
+  providerRef     String?       // Provider transaction reference
+  payerPhone      String?       // Phone number for Telebirr/USSD
+  payerAccount    String?       // Bank account number
+
+  // Metadata
+  description     String?
+  invitationId    String?       // Linked invitation (if lunch fee)
+  screenshot      String?       // Payment screenshot (base64 data URL)
+
+  // Timestamps
+  initiatedAt     DateTime      @default(now())
+  completedAt     DateTime?
+  expiresAt       DateTime?     // Payment expiry
+
+  // Admin notes
+  adminNote       String?
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([memberId])
+  @@index([status])
+  @@index([method])
+  @@index([createdAt])
+}
+
+model PaymentSetting {
+  id              String   @id @default(cuid())
+  key             String   @unique
+  value           String
+  updatedAt       DateTime @updatedAt
+}
+
+// ===== Admin-to-Admin Chat =====
+// Private channel between two admins. Members and other regular admins cannot see these messages.
+// Permission rules:
+//  - SUPER admin can chat with any admin (SUPER or ADMIN).
+//  - Regular ADMIN can chat only with SUPER admins (not with members, not with other regular admins).
+model AdminChatMessage {
+  id           String   @id @default(cuid())
+  fromAdminId  String
+  fromAdmin    Admin    @relation("AdminChatFrom", fields: [fromAdminId], references: [id], onDelete: Cascade)
+  toAdminId    String
+  toAdmin      Admin    @relation("AdminChatTo", fields: [toAdminId], references: [id], onDelete: Cascade)
+  content      String
+  read         Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@index([fromAdminId])
+  @@index([toAdminId])
+  @@index([createdAt])
+}
+
+// ===== Admin Reports =====
+// Reports submitted by Regular Admins to Super Admins.
+// Super Admins see all reports. Regular Admins see only their own submitted reports.
+enum ReportStatus {
+  SUBMITTED    // newly submitted, awaiting review
+  REVIEWED     // super admin has reviewed
+  ARCHIVED     // archived (resolved / dismissed)
+}
+
+model AdminReport {
+  id            String       @id @default(cuid())
+  fromAdminId   String
+  fromAdmin     Admin        @relation("AdminReports", fields: [fromAdminId], references: [id], onDelete: Cascade)
+  title         String
+  body          String
+  status        ReportStatus @default(SUBMITTED)
+  // Optional admin note added by reviewer (Super Admin)
+  reviewerNote  String?
+  reviewedAt    DateTime?
+  reviewedById  String?
+  reviewer      Admin?       @relation("AdminReportReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  createdAt     DateTime     @default(now())
+
+  @@index([fromAdminId])
+  @@index([status])
+  @@index([createdAt])
+}
